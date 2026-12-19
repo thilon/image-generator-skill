@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""水彩纹理成品图合成（image_generator 技能的唯一入口与唯一交付物）。
+"""流体矿石纹理成品图合成（image_generator 技能的唯一入口与唯一交付物）。
 
 背景不再经过任何中间 PNG 文件：本模块先调用同目录 ``texture.generate_background``
-按画布宽高与 seed 在内存中取到双色水彩海岸线背景数据，再在其上按严格左对齐层级
-渲染眉标、衬线主标题、精简副标题、分割线与落款；各层文字优先暖米白 #F7F3E8
-（非纯白）以拉满可读性与冲击力，逐行反差不足时才回退到按底色绑定的高饱和字色
-（浅底深字、深底浅字），最后做文件级与像素级质检。
+按画布宽高、内容驱动 seed 与主题在内存中取到流体矿石背景数据，再在其上按严格左对齐
+层级渲染眉标、衬线主标题、精简副标题、分割线与落款；文字走 ``draw_tracked_text``
+逐字符字距追踪，并以 3*scale 半径暗色高斯柔影 Alpha 合成；各层文字优先暖米白
+#F7F3E8（非纯白），逐行反差不足时才回退到按底色绑定的高饱和字色（浅底深字、深底浅字），
+最后做文件级与像素级质检。
 画布恒为 16:9，所有字号与画布高度绑定（主标题 8.5%–11%、副标题为其 34%–42%、
 眉标与落款为其 22%–28%），并按标题长度自适应；副标题优先单行（默认字号量整句宽度，
 放不下先微调字号压进单行，仅确实过长才折行，折行时第二行不足 4 字则提前 2 字断句）；
@@ -27,7 +28,6 @@ import json
 import math
 import os
 import re
-import secrets
 import sys
 import time
 from pathlib import Path
@@ -35,7 +35,7 @@ from typing import Any
 
 try:
     import numpy as np
-    from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont, PngImagePlugin
 except Exception as exc:  # pragma: no cover - 运行环境缺依赖时给出可读错误
     print(
         f"RENDER_ERROR: 无法导入 Pillow / numpy（{exc}）；当前解释器：{sys.executable}。"
@@ -52,6 +52,7 @@ try:
         MAX_SEED,
         Background,
         TextureError,
+        derive_seed,
         generate_background,
         normalize_size,
     )
@@ -211,6 +212,18 @@ RECIPES: dict[str, dict[str, Any]] = {
     },
 }
 RECIPE_ORDER = tuple(RECIPES)
+# 文案配方 → 矿石主题：标题 / 论点决定色带走势，seed 再调制流向与纹理参数。
+RECIPE_THEME = {
+    "obsidian_gold": "obsidian_gold",
+    "cinnabar_charcoal": "crimson_rosegold",
+    "abyssal_teal_ochre": "sapphire_silver",
+    "sumi_alabaster": "amethyst_pearl",
+    "pine_warm_sand": "emerald_jade",
+}
+# 字距追踪（占字号比例）与柔影系数：半径 = 3 * (字号 / SHADOW_UNIT)，即 spec 的 3*scale。
+TRACKING_RATIO = 0.04
+SHADOW_UNIT = 32.0
+SHADOW_ALPHA = 0.62
 
 TENSION_WORDS = (
     "颠覆", "突破", "锐评", "关键", "决断", "反转", "破局", "危机", "赌注", "撕裂",
@@ -346,15 +359,53 @@ PROBE = ImageDraw.Draw(Image.new("RGB", (8, 8)))
 
 
 def text_bbox(text: str, font: ImageFont.FreeTypeFont, origin: tuple[int, int] = (0, 0)) -> tuple[int, int, int, int]:
-    """用 textbbox 取一行文字的真实像素外接框。"""
+    """用 textbbox 取一行文字的真实像素外接框（含逐字符 tracking 的累计宽度）。"""
     # Pillow 的 textbbox 声明返回 float 四元组，这里统一取整成像素坐标。
     left, top, right, bottom = PROBE.textbbox(origin, text, font=font)
+    step = int(round(float(getattr(font, "size", 0) or 0) * TRACKING_RATIO))
+    right += step * max(0, len(text) - 1)
     return int(round(left)), int(round(top)), int(round(right)), int(round(bottom))
 
 
 def text_ink_width(text: str, font: ImageFont.FreeTypeFont) -> int:
     box = text_bbox(text, font)
     return max(0, box[2] - box[0])
+
+
+def draw_tracked_text(
+    canvas: Image.Image,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    xy: tuple[int, int],
+    fill: tuple[int, int, int],
+    *,
+    size: int,
+    tracking: int | None = None,
+) -> None:
+    """逐字符累加字宽与追踪间距绘制一行，再做暗色高斯柔影 Alpha 合成。
+
+    先按字符把墨迹写进单通道 mask（中英文混排都按同一 tracking 累加），再以
+    ``3*scale`` 半径（scale = 字号 / SHADOW_UNIT）生成高斯模糊的暗色底层阴影，
+    与近白字分别 ``alpha_composite`` 到画布上，保证深底上的文字对比度。
+    """
+    mask = Image.new("L", canvas.size, 0)
+    measure = ImageDraw.Draw(mask)
+    pen_x = float(xy[0])
+    step = int(round(size * TRACKING_RATIO)) if tracking is None else int(tracking)
+    for char in str(text or ""):
+        measure.text((int(round(pen_x)), int(xy[1])), char, font=font, fill=255)
+        pen_x += float(measure.textlength(char, font=font)) + float(step)
+
+    radius = max(2, int(round(3.0 * (float(size) / SHADOW_UNIT))))
+    blurred = mask.filter(ImageFilter.GaussianBlur(radius))
+    shadow_alpha = blurred.point(lambda value: int(value * SHADOW_ALPHA))
+    shadow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    shadow.putalpha(shadow_alpha)
+    canvas.alpha_composite(shadow)
+
+    ink = Image.new("RGBA", canvas.size, (int(fill[0]), int(fill[1]), int(fill[2]), 255))
+    ink.putalpha(mask)
+    canvas.alpha_composite(ink)
 
 
 def _rgb(value: str | tuple[int, int, int]) -> tuple[int, int, int]:
@@ -611,7 +662,7 @@ def dark_region_ratio(manifest: dict[str, Any]) -> float:
     深色区域采用**固定比例定位**（fixed-ratio）：宽高只由画布尺寸与底图分界参数推导，
     完全不随文案字数、行数或字号变化，因此文案再长也只会缩小文字、不会撑大深区。
 
-    底图深色区域右缘取「任意高度、任意海岸线噪声都仍完全处于深区」的最坏分界
+    底图深色区域右缘取「任意高度、任意低频扰动都仍完全处于深区」的最坏分界
     0.53 - 0.062 - |tilt| / 2，再内缩 1.4% 作为安全余量；融合带从这条右缘
     之后再展开，带内融合权重由 0 平滑升到 1，因此文字区始终落在纯深底上。
     结果夹在 0.40..0.44，保证 640x360..4000x2250 任何 16:9 画布都有可读的文字列宽。
@@ -748,8 +799,13 @@ def build_block(
     if block_top_abs - area[1] < safe_margin or area[3] - block_bottom_abs < safe_margin:
         return None
 
-    title_ink_widest = max((box[2] for box in boxes_by_role["title"]), default=left) - left
-    divider_width = max(24, min(max_width, int(canvas_width * 0.20), max(72, title_ink_widest // 2)))
+    # 分割线右端自动对齐副标题宽度；副标题为空时回退到主标题墨迹的一半。
+    sub_ink_widest = max((box[2] for box in boxes_by_role["subtitle"]), default=0) - left
+    if sub_ink_widest > 0:
+        divider_width = max(24, min(max_width, int(sub_ink_widest)))
+    else:
+        title_ink_widest = max((box[2] for box in boxes_by_role["title"]), default=left) - left
+        divider_width = max(24, min(max_width, int(canvas_width * 0.20), max(72, title_ink_widest // 2)))
     line_metrics = [
         {
             "role": entry["role"],
@@ -802,7 +858,7 @@ def assemble_manifest(
     """把背景回执与文案分析拼成配方回执（随成品图 PNG 元数据一起落盘）。
 
     背景由 ``texture.generate_background`` 在内存中生成，回执不再从中间 PNG 读取：
-    画布、配色、海岸线、SDF 融合带与纹理选择来自 ``Background.profile``，
+    画布、配色、矿石主题、扰动 smoothstep 融合带与纹理选择来自 ``Background.profile``，
     配方 / 字色候选 / 文案来自本轮文案分析与入参，两者口径与旧底图回执完全一致。
     """
     width, height = background.width, background.height
@@ -872,7 +928,7 @@ def assemble_manifest(
             "light_side": "right",
             "text_anchor": "left-middle",
             "title_ink_preference": _hex(SOFT_WHITE_TEXT),
-            "transition_style": "coastline-sdf",
+            "transition_style": "perturbed-smoothstep",
             "delivery": "single_final_image",
         },
         "text_free": text_free,
@@ -1104,6 +1160,8 @@ def write_final_image(
     哈希部分不含任何额外前缀、后缀或其它字符，只保留图片格式扩展名 ``.png``。
     写入同目录临时文件后原子替换，回读重算一次哈希，确保文件名就是这张图的哈希值。
     """
+    if canvas.mode != "RGB":
+        canvas = canvas.convert("RGB")
     buffer = io.BytesIO()
     canvas.save(buffer, format="PNG", pnginfo=info, dpi=(180, 180), optimize=True)
     data = buffer.getvalue()
@@ -1146,6 +1204,8 @@ def render_text_free(base: Image.Image, manifest: dict[str, Any], output_dir: Pa
         "recipe": manifest.get("recipe"),
         "label": manifest.get("label"),
         "seed": manifest.get("seed"),
+        "seed_source": manifest.get("seed_source"),
+        "theme": manifest.get("theme"),
         "tone": manifest.get("tone"),
         "texture": [
             item.get("id")
@@ -1187,7 +1247,7 @@ def render_text_free(base: Image.Image, manifest: dict[str, Any], output_dir: Pa
     print(f"RENDER_RECIPE={manifest.get('recipe')}")
     print(f"RENDER_MANIFEST={json.dumps(receipt, ensure_ascii=False, sort_keys=True)}")
     print(
-        f"水彩纹理无字成品图：{receipt['label']}，左深右浅，"
+        f"矿石纹理无字成品图：{receipt['label']}，左深右浅，"
         f"{width}x{height}（16:9），未落任何文字，质检通过；"
         f"最终文件名即该图 SHA-256：{digest}.png。"
     )
@@ -1200,12 +1260,43 @@ def render(args: argparse.Namespace) -> int:
 
     requested = (int(args.size[0]), int(args.size[1]))
     width, height = normalize_size(*requested)
-    # seed 决定配色、海岸线倾角与纹理：省略时每轮随机取新种子，所以同文案重复生成也会得到不同背景。
-    seed = int(args.seed) if args.seed is not None else int(secrets.randbits(64))
+
+    # 先定落墨字段（副标题缺省取第一条论点），品牌词校验在生成任何像素前完成。
+    text_free = wants_text_free(args.title, args.argument, args.summary)
+    if args.subtitle is None:
+        subtitle = _default_subtitle({}, list(args.argument or []), list(args.summary or []))
+    else:
+        subtitle = str(args.subtitle).strip()
+    if text_free:
+        text_fields = {"eyebrow": "", "title": "", "subtitle": "", "footer": ""}
+    else:
+        if not str(args.title or "").strip():
+            raise RenderError("主标题不能为空：请传 --title；或让标题 / 论点 / 摘要全部留空以生成无字成品图")
+        text_fields = {
+            "eyebrow": str(args.eyebrow or "").strip(),
+            "title": str(args.title or "").strip(),
+            "subtitle": subtitle,
+            "footer": str(args.footer or "").strip(),
+        }
+    ensure_brand_free(text_fields)
+
+    # 内容驱动确定性 seed：title | eyebrow | 主标题各行 | argument | subtitle | footer，
+    # 每项 strip 后以 | 拼接，取 SHA-256 前 8 字节大端无符号整数；显式 --seed 可覆盖。
+    if args.seed is not None:
+        seed = int(args.seed)
+        seed_source = "explicit-cli"
+    else:
+        seed_parts = (
+            [str(args.title or ""), str(args.eyebrow or "")]
+            + [line for line in str(args.title or "").splitlines()]
+            + [str(item or "") for item in (args.argument or [])]
+            + [subtitle, str(args.footer or "")]
+        )
+        seed = derive_seed(seed_parts)
+        seed_source = "content-sha256"
     if not 0 <= seed <= MAX_SEED:
         raise RenderError(f"seed 必须在 0..{MAX_SEED} 之间：{seed}")
 
-    # 先按文案定配方与落墨字段：品牌词校验在生成背景之前完成，命中即不生成任何像素。
     decision = analyze_text(
         title=args.title,
         arguments=list(args.argument or []),
@@ -1214,29 +1305,13 @@ def render(args: argparse.Namespace) -> int:
         recipe=args.recipe,
         tone=args.tone,
     )
-    text_free = wants_text_free(args.title, args.argument, args.summary)
-    if args.subtitle is None:
-        subtitle = _default_subtitle(decision, list(args.argument or []), list(args.summary or []))
-    else:
-        subtitle = args.subtitle.strip()
-    if text_free:
-        text_fields = {"eyebrow": "", "title": "", "subtitle": "", "footer": ""}
-    else:
-        if not str(args.title or "").strip():
-            raise RenderError("主标题不能为空：请传 --title；或让标题 / 论点 / 摘要全部留空以生成无字成品图")
-        text_fields = {
-            "eyebrow": (args.eyebrow or "").strip(),
-            "title": (args.title or "").strip(),
-            "subtitle": subtitle,
-            "footer": (args.footer or "").strip(),
-        }
-    ensure_brand_free(text_fields)
 
     # 背景按画布宽高与 seed 在内存中生成（generate_background 返回像素与回执），不写中间 PNG。
     background = generate_background(
         width,
         height,
         seed,
+        theme=str(args.theme).strip().lower() if args.theme else RECIPE_THEME.get(decision["recipe"]),
         texture=args.texture,
         texture_count=args.texture_count,
         transition_width=args.transition_width,
@@ -1250,6 +1325,8 @@ def render(args: argparse.Namespace) -> int:
             "请重新调用 texture.generate_background"
         )
     manifest = assemble_manifest(background, decision, seed, requested, text_fields, text_free)
+    manifest["seed_source"] = seed_source
+    manifest["theme"] = background.profile.get("theme")
     # title / argument / summary 全空：跳过文字排版，直接交付无字成品图。
     if manifest_is_text_free(manifest):
         return render_text_free(base, manifest, output_dir, started)
@@ -1280,7 +1357,8 @@ def render(args: argparse.Namespace) -> int:
         )
 
     background_pixels = pixels.copy()
-    canvas = Image.fromarray(pixels)
+    # RGBA 画布：文字先落单通道 mask，再以暗色高斯柔影 + 字色分别 Alpha 合成。
+    canvas = Image.fromarray(pixels).convert("RGBA")
     draw = ImageDraw.Draw(canvas)
     accent = _saturate(_rgb(manifest.get("accent", "#C9A15C")), 0.66)
 
@@ -1305,15 +1383,15 @@ def render(args: argparse.Namespace) -> int:
     line_colors: list[tuple[tuple[int, int, int, int], tuple[int, int, int], str, float]] = []
     for line, box, pen_y in zip(layout["eyebrow"], layout["eyebrow_boxes"], pens["eyebrow"]):
         color = line_color("eyebrow", box, 3.0)
-        draw.text((left, pen_y), line, font=fonts["aux"], fill=color)
+        draw_tracked_text(canvas, line, fonts["aux"], (left, pen_y), color, size=layout["sizes"]["aux"])
         line_colors.append((box, color, "eyebrow", 3.0))
     for line, box, pen_y in zip(layout["title"], layout["title_boxes"], pens["title"]):
         color = line_color("title", box, TITLE_CONTRAST)
-        draw.text((left, pen_y), line, font=fonts["title"], fill=color)
+        draw_tracked_text(canvas, line, fonts["title"], (left, pen_y), color, size=layout["sizes"]["title"])
         line_colors.append((box, color, "title", TITLE_CONTRAST))
     for line, box, pen_y in zip(layout["subtitle"], layout["subtitle_boxes"], pens["subtitle"]):
         color = line_color("subtitle", box, 4.5)
-        draw.text((left, pen_y), line, font=fonts["subtitle"], fill=color)
+        draw_tracked_text(canvas, line, fonts["subtitle"], (left, pen_y), color, size=layout["sizes"]["subtitle"])
         line_colors.append((box, color, "subtitle", 4.5))
     divider_y = layout.get("divider_y")
     if divider_y is not None:
@@ -1327,7 +1405,7 @@ def render(args: argparse.Namespace) -> int:
         )
     for line, box, pen_y in zip(layout["footer"], layout["footer_boxes"], pens["footer"]):
         color = line_color("footer", box, 4.5)
-        draw.text((left, pen_y), line, font=fonts["aux"], fill=color)
+        draw_tracked_text(canvas, line, fonts["aux"], (left, pen_y), color, size=layout["sizes"]["aux"])
         line_colors.append((box, color, "footer", 4.5))
 
     # 像素级质检：左对齐、字号层级、逐行反差、无硬边框。
@@ -1375,12 +1453,16 @@ def render(args: argparse.Namespace) -> int:
         "recipe": manifest.get("recipe"),
         "label": manifest.get("label"),
         "seed": manifest.get("seed"),
+        "seed_source": manifest.get("seed_source"),
+        "theme": manifest.get("theme"),
         "tone": manifest.get("tone"),
         "texture": [
             item.get("id")
             for item in (manifest.get("texture") or {}).get("styles") or []
             if isinstance(item, dict)
         ],
+        "text_tracking": round(TRACKING_RATIO, 3),
+        "text_shadow": {"radius": "3*(size/32)", "alpha": SHADOW_ALPHA, "composite": "alpha"},
         "ink_kind": kind,
         "ink": _hex(ink),
         "text_ink": _hex(text_ink),
@@ -1450,7 +1532,7 @@ def render(args: argparse.Namespace) -> int:
     print(f"RENDER_RECIPE={manifest['recipe']}")
     print(f"RENDER_MANIFEST={json.dumps(receipt, ensure_ascii=False, sort_keys=True)}")
     print(
-        f"水彩纹理成品图：{receipt['label']}，左深右浅（明度差 {region_gap:.2f}），"
+        f"矿石纹理成品图：{receipt['label']}，左深右浅（明度差 {region_gap:.2f}），"
         f"{width}x{height}（16:9），文字优先暖米白 {_hex(SOFT_WHITE_TEXT)}（"
         f"{'全部近白' if text_white else '部分行反差不足已回退高饱和'}），"
         f"主标题 {title_ink}，文字字色 {_hex(text_ink)}（{text_score:.2f}:1 首选），"
@@ -1500,6 +1582,7 @@ def main() -> int:
         description="调用 generate_background 取背景并在内存中合成左对齐文字封面，直接输出唯一成品图"
     )
     parser.add_argument(
+        "-o",
         "--output",
         required=True,
         help="成品图落盘路径或目录；文件名恒为该图 SHA-256（<sha256>.png），传入的文件名不参与命名",
@@ -1510,7 +1593,10 @@ def main() -> int:
         default=DEFAULT_SIZE,
         help="画布 WxH；恒收敛为 16:9，默认 2560x1440",
     )
-    parser.add_argument("--seed", type=int, default=None, help="64 位确定性种子；省略时每轮随机生成（复现请传回 RENDER_SEED=）")
+    parser.add_argument("--theme", default=None, help="矿石主题 id（obsidian_gold / emerald_jade / sapphire_silver / crimson_rosegold / amethyst_pearl）；省略时由文案配方映射")
+    parser.add_argument("--width", type=int, default=None, help="画布宽，默认 2560；与 --height 一起用于替代 --size，宽度决定严格 16:9")
+    parser.add_argument("--height", type=int, default=None, help="画布高，默认 1440；仅与 --width 搭配使用，最终按宽收敛为 16:9")
+    parser.add_argument("--seed", type=int, default=None, help="64 位确定性种子；省略时由 title|eyebrow|主标题各行|argument|subtitle|footer 的 SHA-256 派生")
     parser.add_argument("--title", default="", help="文章标题（参与配方分析与主标题渲染；全空时输出无字成品图）")
     parser.add_argument("--argument", action="append", default=[], help="核心论点，可重复传入")
     parser.add_argument("--summary", action="append", default=[], help="摘要，可重复传入")
@@ -1520,7 +1606,7 @@ def main() -> int:
         default="auto",
         help=(
             "纹理选项：auto / random / none，或逗号分隔的风格 id 与组名"
-            "（wash / material / ink）；只调节背景纹理强度，不改变海岸线与配色规范"
+            "（wash / material / ink）；只调节矿石裂隙 / 细脉振幅，不改变主题与配色规范"
         ),
     )
     parser.add_argument("--texture-count", type=int, default=None, help="auto / random 时组合数量（1..7）")
@@ -1537,6 +1623,9 @@ def main() -> int:
     parser.add_argument("--footer", default="", help="底部落款；禁止应用名称")
     parser.add_argument("--force", action="store_true", help="保留兼容；成品图按哈希命名，同名即同图，本就幂等")
     args = parser.parse_args()
+    # 未显式传 --size 时，--width / --height 决定画布；高度最终仍按宽度收敛为 16:9。
+    if args.size == DEFAULT_SIZE and (args.width is not None or args.height is not None):
+        args.size = (int(args.width if args.width is not None else 2560), int(args.height if args.height is not None else 1440))
     try:
         return render(args)
     except TextureError as exc:
